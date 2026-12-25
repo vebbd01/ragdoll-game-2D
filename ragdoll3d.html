@@ -1,0 +1,511 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>3D Ragdoll Sandbox - HP & Damage</title>
+<style>
+  * { box-sizing: border-box; user-select: none; }
+  body { margin: 0; overflow: hidden; background: #111827; font-family: system-ui, -apple-system, sans-serif; color: #fff; }
+  #toolbar {
+    position: fixed; top: 12px; left: 50%; transform: translateX(-50%);
+    display: flex; gap: 7px; flex-wrap: wrap; justify-content: center;
+    background: rgba(15,23,42,0.92); border: 1px solid rgba(255,255,255,0.22);
+    padding: 8px 12px; border-radius: 14px; z-index: 10;
+  }
+  button {
+    background: #1e293b; color: #f8fafc; border: 1px solid rgba(255,255,255,0.22);
+    padding: 7px 12px; border-radius: 9px; font-weight: 700; font-size: 12.5px; cursor: pointer;
+  }
+  button:hover { background: #334155; }
+  button.active { background: #2563eb; border-color: #93c5fd; }
+  #btn-gun.active { background: #f59e0b; color: #000; border-color: #fde047; }
+  #btn-bomb.active { background: #dc2626; border-color: #fca5a5; }
+  #help {
+    position: fixed; bottom: 12px; left: 50%; transform: translateX(-50%);
+    background: rgba(15,23,42,0.88); border: 1px solid rgba(255,255,255,0.2);
+    padding: 6px 14px; border-radius: 99px; font-size: 12px; color: rgba(255,255,255,0.9);
+    pointer-events: none; white-space: nowrap;
+  }
+  #err {
+    position: fixed; top: 64px; left: 50%; transform: translateX(-50%);
+    background: #991b1b; color: #fff; padding: 8px 14px; border-radius: 10px;
+    font-size: 12px; display: none; z-index: 20;
+  }
+</style>
+</head>
+<body>
+
+<div id="toolbar">
+  <button id="btn-grab" class="active">✋ Nắm kéo</button>
+  <button id="btn-gun">🔫 Bắn súng</button>
+  <button id="btn-bomb">💣 Đặt bom</button>
+  <button id="btn-spawn">➕ Thêm người</button>
+  <button id="btn-stand">🧍 Dựng dậy</button>
+  <button id="btn-slow">🐢 Slow-Mo</button>
+  <button id="btn-clear">🗑 Reset</button>
+</div>
+<div id="err"></div>
+<div id="help">Chuột trái: Nắm/Bắn/Bom · Chuột phải kéo: Xoay góc nhìn · Cuộn: Zoom · R: Hồi sinh &amp; dậy</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const errBox = document.getElementById('err');
+function showErr(msg) { errBox.textContent = msg; errBox.style.display = 'block'; }
+window.addEventListener('error', e => showErr('Lỗi JS: ' + e.message));
+if (!window.THREE) { showErr('Không tải được Three.js.'); throw new Error('THREE missing'); }
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x111827);
+scene.fog = new THREE.Fog(0x111827, 45, 120);
+
+const camera = new THREE.PerspectiveCamera(56, window.innerWidth / window.innerHeight, 0.1, 240);
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+renderer.setSize(window.innerWidth, window.innerHeight);
+document.body.appendChild(renderer.domElement);
+
+scene.add(new THREE.HemisphereLight(0xf8fafc, 0x334155, 1.2));
+const dirLight = new THREE.DirectionalLight(0xffffff, 0.95);
+dirLight.position.set(18, 30, 16);
+scene.add(dirLight);
+
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(100, 100), new THREE.MeshLambertMaterial({ color: 0x1f2937 }));
+floor.rotation.x = -Math.PI / 2;
+scene.add(floor);
+
+const grid = new THREE.GridHelper(100, 50, 0x64748b, 0x334155);
+grid.position.y = 0.03;
+scene.add(grid);
+
+let camYaw = 0.35, camPitch = 0.35, camDist = 17;
+const camTarget = new THREE.Vector3(0, 2.3, 0);
+function updateCamera() {
+  const cp = Math.cos(camPitch);
+  camera.position.set(
+    camTarget.x + Math.sin(camYaw) * cp * camDist,
+    camTarget.y + Math.sin(camPitch) * camDist,
+    camTarget.z + Math.cos(camYaw) * cp * camDist
+  );
+  camera.lookAt(camTarget);
+}
+updateCamera();
+
+let mode = 'grab', slowMo = false;
+const characters = [];
+const bodies = [];
+const constraints = [];
+const bursts = [];
+
+const outfits = [
+  { shirt: 0x38bdf8, pants: 0x1e3a8a },
+  { shirt: 0xf472b6, pants: 0x4c1d95 },
+  { shirt: 0x4ade80, pants: 0x14532d },
+  { shirt: 0xfbbf24, pants: 0x78350f },
+  { shirt: 0xf97316, pants: 0x1e293b }
+];
+
+const eyeMat = new THREE.MeshBasicMaterial({ color: 0x0f172a });
+const shoeMat = new THREE.MeshLambertMaterial({ color: 0x0f172a });
+
+function makeHeadMesh(skinColor) {
+  const g = new THREE.Group();
+  g.add(new THREE.Mesh(new THREE.SphereGeometry(0.38, 16, 14), new THREE.MeshLambertMaterial({ color: skinColor })));
+  const eyeL = new THREE.Mesh(new THREE.SphereGeometry(0.065, 8, 8), eyeMat);
+  const eyeR = new THREE.Mesh(new THREE.SphereGeometry(0.065, 8, 8), eyeMat);
+  eyeL.position.set(-0.14, 0.06, 0.34);
+  eyeR.position.set(0.14, 0.06, 0.34);
+  g.add(eyeL, eyeR);
+  return g;
+}
+
+function makeLimbMesh(radius, len, color, withShoe = false) {
+  const g = new THREE.Group();
+  g.add(new THREE.Mesh(new THREE.CylinderGeometry(radius, radius * 0.9, len, 12), new THREE.MeshLambertMaterial({ color })));
+  if (withShoe) {
+    const shoe = new THREE.Mesh(new THREE.BoxGeometry(radius * 2.1, 0.22, radius * 3.1), shoeMat);
+    shoe.position.set(0, -len * 0.52, 0.12);
+    g.add(shoe);
+  }
+  return g;
+}
+
+function makeHpBar() {
+  const g = new THREE.Group();
+  const bg = new THREE.Mesh(new THREE.PlaneGeometry(1.4, 0.2), new THREE.MeshBasicMaterial({ color: 0x0f172a, side: THREE.DoubleSide }));
+  const fill = new THREE.Mesh(new THREE.PlaneGeometry(1.32, 0.14), new THREE.MeshBasicMaterial({ color: 0x22c55e, side: THREE.DoubleSide }));
+  fill.position.z = 0.01;
+  g.add(bg, fill);
+  scene.add(g);
+  return { group: g, fill };
+}
+
+function makeBody(char, relOffset, mesh, halfY, x, y, z, mass = 1) {
+  mesh.position.set(x, y, z);
+  scene.add(mesh);
+  const b = {
+    char, relOffset, mesh, halfY,
+    pos: new THREE.Vector3(x, y, z),
+    prev: new THREE.Vector3(x, y, z),
+    mass,
+    hitCooldown: 0
+  };
+  bodies.push(b);
+  return b;
+}
+
+function link(a, b, stiffness = 0.85, minRatio = 0.9, maxRatio = 1.1) {
+  const rest = Math.max(0.25, a.pos.distanceTo(b.pos));
+  constraints.push({ a, b, rest, stiffness, minLen: rest * minRatio, maxLen: rest * maxRatio });
+}
+
+function damageCharacter(ch, amount) {
+  if (ch.hp <= 0) return;
+  ch.hp = Math.max(0, ch.hp - amount);
+  const ratio = ch.hp / ch.maxHp;
+  ch.hpBar.fill.scale.x = Math.max(0.001, ratio);
+  ch.hpBar.fill.position.x = -(1 - ratio) * 0.66;
+  ch.hpBar.fill.material.color.setHex(ratio > 0.5 ? 0x22c55e : ratio > 0.25 ? 0xfacc15 : 0xef4444);
+  if (ch.hp === 0) {
+    ch.knockedTimer = 9999;
+    ch.recovering = 0;
+  }
+}
+
+function spawnCharacter3D(x, z) {
+  const o = outfits[Math.floor(Math.random() * outfits.length)];
+  const skin = 0xffd5b0;
+  const rel = {
+    head:  new THREE.Vector3(0, 1.8, 0),
+    chest: new THREE.Vector3(0, 0.8, 0),
+    hips:  new THREE.Vector3(0, 0, 0),
+    lArm:  new THREE.Vector3(-0.78, 0.8, 0),
+    rArm:  new THREE.Vector3(0.78, 0.8, 0),
+    lLeg:  new THREE.Vector3(-0.28, -1.07, 0),
+    rLeg:  new THREE.Vector3(0.28, -1.07, 0)
+  };
+  const hipY = 2.05;
+  const char = {
+    hp: 100,
+    maxHp: 100,
+    knockedTimer: 0,
+    recovering: 0,
+    hpBar: makeHpBar(),
+    parts: {}
+  };
+
+  char.parts.head  = makeBody(char, rel.head,  makeHeadMesh(skin),              0.38, x + rel.head.x,  hipY + rel.head.y,  z, 0.7);
+  char.parts.chest = makeBody(char, rel.chest, makeLimbMesh(0.46, 1.05, o.shirt), 0.52, x + rel.chest.x, hipY + rel.chest.y, z, 1.2);
+  char.parts.hips  = makeBody(char, rel.hips,  makeLimbMesh(0.42, 0.55, o.pants), 0.28, x + rel.hips.x,  hipY + rel.hips.y,  z, 1.1);
+  char.parts.lArm  = makeBody(char, rel.lArm,  makeLimbMesh(0.16, 0.95, skin),    0.48, x + rel.lArm.x,  hipY + rel.lArm.y,  z, 0.55);
+  char.parts.rArm  = makeBody(char, rel.rArm,  makeLimbMesh(0.16, 0.95, skin),    0.48, x + rel.rArm.x,  hipY + rel.rArm.y,  z, 0.55);
+  char.parts.lLeg  = makeBody(char, rel.lLeg,  makeLimbMesh(0.19, 1.15, o.pants, true), 0.62, x + rel.lLeg.x, hipY + rel.lLeg.y, z, 0.75);
+  char.parts.rLeg  = makeBody(char, rel.rLeg,  makeLimbMesh(0.19, 1.15, o.pants, true), 0.62, x + rel.rLeg.x, hipY + rel.rLeg.y, z, 0.75);
+
+  const p = char.parts;
+  link(p.head, p.chest, 0.95, 0.92, 1.08);
+  link(p.chest, p.hips, 0.95, 0.95, 1.05);
+  link(p.head, p.hips, 0.45, 0.9, 1.15);
+  link(p.chest, p.lArm, 0.9, 0.9, 1.1);
+  link(p.chest, p.rArm, 0.9, 0.9, 1.1);
+  link(p.hips, p.lLeg, 0.92, 0.92, 1.08);
+  link(p.hips, p.rLeg, 0.92, 0.92, 1.08);
+
+  characters.push(char);
+}
+
+function reviveAndStandAll() {
+  for (const ch of characters) {
+    ch.hp = ch.maxHp;
+    ch.hpBar.fill.scale.x = 1;
+    ch.hpBar.fill.position.x = 0;
+    ch.hpBar.fill.material.color.setHex(0x22c55e);
+    ch.knockedTimer = 0;
+    ch.recovering = 0.05;
+  }
+}
+
+function spawnBurst(pos, color, count = 12, speed = 8) {
+  const mat = new THREE.MeshBasicMaterial({ color });
+  const geo = new THREE.BoxGeometry(0.26, 0.26, 0.26);
+  for (let i = 0; i < count; i++) {
+    const m = new THREE.Mesh(geo, mat);
+    m.position.copy(pos);
+    scene.add(m);
+    bursts.push({
+      mesh: m,
+      vel: new THREE.Vector3((Math.random() - 0.5) * speed * 1.6, Math.random() * speed + 2, (Math.random() - 0.5) * speed * 1.6),
+      life: 0.5 + Math.random() * 0.2
+    });
+  }
+}
+
+function applyDamageImpulse(origin, radius, strength, maxDmg, knockSeconds = 3.5) {
+  const hitChars = new Map();
+  for (const b of bodies) {
+    const diff = b.pos.clone().sub(origin);
+    const d = diff.length();
+    if (d < radius) {
+      const ratio = 1 - d / radius;
+      const ch = b.char;
+      const prevDmg = hitChars.get(ch) || 0;
+      hitChars.set(ch, Math.max(prevDmg, maxDmg * ratio));
+
+      ch.knockedTimer = Math.max(ch.knockedTimer, knockSeconds);
+      ch.recovering = 0;
+      const f = Math.min(2.4, ratio * strength / b.mass);
+      const dir = d > 0.01 ? diff.normalize() : new THREE.Vector3(0, 1, 0);
+      dir.y += 0.5;
+      b.prev.sub(dir.multiplyScalar(f));
+    }
+  }
+  hitChars.forEach((dmg, ch) => damageCharacter(ch, dmg));
+}
+
+const raycaster = new THREE.Raycaster();
+const pointer = new THREE.Vector2();
+const dragPlane = new THREE.Plane();
+let dragged = null, rightDrag = false, lastX = 0, lastY = 0;
+
+function setPointer(e) {
+  pointer.x = (e.clientX / window.innerWidth) * 2 - 1;
+  pointer.y = -(e.clientY / window.innerHeight) * 2 + 1;
+}
+
+function getBodyFromHit(obj) {
+  let cur = obj;
+  while (cur) {
+    const found = bodies.find(b => b.mesh === cur);
+    if (found) return found;
+    cur = cur.parent;
+  }
+  return null;
+}
+
+renderer.domElement.addEventListener('contextmenu', e => e.preventDefault());
+renderer.domElement.addEventListener('mousedown', e => {
+  lastX = e.clientX; lastY = e.clientY;
+  if (e.button === 2 || e.altKey) { rightDrag = true; return; }
+  if (e.button !== 0) return;
+
+  setPointer(e);
+  raycaster.setFromCamera(pointer, camera);
+  const roots = bodies.map(b => b.mesh);
+
+  if (mode === 'grab') {
+    const hits = raycaster.intersectObjects(roots, true);
+    if (hits.length) {
+      dragged = getBodyFromHit(hits[0].object);
+      if (dragged) {
+        dragged.char.knockedTimer = Math.max(dragged.char.knockedTimer, 3.5);
+        dragged.char.recovering = 0;
+        const camDir = new THREE.Vector3();
+        camera.getWorldDirection(camDir);
+        dragPlane.setFromNormalAndCoplanarPoint(camDir.negate(), dragged.pos);
+      }
+    }
+  } else if (mode === 'gun') {
+    const hits = raycaster.intersectObjects(roots, true);
+    const pt = hits.length ? hits[0].point : raycaster.ray.origin.clone().addScaledVector(raycaster.ray.direction, 16);
+    spawnBurst(pt, 0xfef08a, 8, 6);
+    applyDamageImpulse(pt, 3.6, 1.35, 25, 3.2);
+  } else if (mode === 'bomb') {
+    const hitFloor = new THREE.Vector3();
+    const ok = raycaster.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), hitFloor);
+    const pt = ok ? hitFloor : raycaster.ray.origin.clone().addScaledVector(raycaster.ray.direction, 16);
+    pt.y = Math.max(0.4, Math.min(20, pt.y));
+    spawnBurst(pt, 0xf97316, 22, 12);
+    applyDamageImpulse(pt, 11, 2.3, 75, 4.5);
+  }
+});
+
+window.addEventListener('mousemove', e => {
+  if (rightDrag) {
+    camYaw -= (e.clientX - lastX) * 0.008;
+    camPitch = Math.max(0.15, Math.min(1.15, camPitch + (e.clientY - lastY) * 0.008));
+    updateCamera();
+  } else if (dragged) {
+    setPointer(e);
+    raycaster.setFromCamera(pointer, camera);
+    const hit = new THREE.Vector3();
+    if (raycaster.ray.intersectPlane(dragPlane, hit)) {
+      hit.y = Math.max(dragged.halfY, Math.min(22, hit.y));
+      dragged.pos.copy(hit);
+      dragged.prev.copy(hit);
+    }
+  }
+  lastX = e.clientX; lastY = e.clientY;
+});
+
+window.addEventListener('mouseup', () => { dragged = null; rightDrag = false; });
+window.addEventListener('wheel', e => { camDist = Math.max(8, Math.min(38, camDist + e.deltaY * 0.012)); updateCamera(); }, { passive: true });
+window.addEventListener('keydown', e => { if (e.code === 'KeyR') reviveAndStandAll(); });
+
+function setMode(m) {
+  mode = m;
+  document.getElementById('btn-grab').classList.toggle('active', m === 'grab');
+  document.getElementById('btn-gun').classList.toggle('active', m === 'gun');
+  document.getElementById('btn-bomb').classList.toggle('active', m === 'bomb');
+}
+document.getElementById('btn-grab').onclick = () => setMode('grab');
+document.getElementById('btn-gun').onclick = () => setMode('gun');
+document.getElementById('btn-bomb').onclick = () => setMode('bomb');
+document.getElementById('btn-spawn').onclick = () => spawnCharacter3D((Math.random() - 0.5) * 14, (Math.random() - 0.5) * 8);
+document.getElementById('btn-stand').onclick = reviveAndStandAll;
+document.getElementById('btn-slow').onclick = e => { slowMo = !slowMo; e.target.classList.toggle('active', slowMo); };
+document.getElementById('btn-clear').onclick = resetScene;
+
+function resetScene() {
+  for (const b of bodies) scene.remove(b.mesh);
+  for (const ch of characters) scene.remove(ch.hpBar.group);
+  bodies.length = 0; constraints.length = 0; characters.length = 0; dragged = null;
+  spawnCharacter3D(-4.2, 0);
+  spawnCharacter3D(4.2, 0);
+}
+
+let last = performance.now();
+function loop(now) {
+  requestAnimationFrame(loop);
+  const rawDt = Math.min((now - last) / 1000, 0.033);
+  last = now;
+  const dt = slowMo ? rawDt * 0.25 : rawDt;
+
+  for (const ch of characters) {
+    if (ch.hp > 0 && ch.knockedTimer > 0) {
+      ch.knockedTimer = Math.max(0, ch.knockedTimer - dt);
+      if (ch.knockedTimer === 0) ch.recovering = 0.05;
+    } else if (ch.hp > 0 && ch.recovering > 0 && ch.recovering < 1) {
+      ch.recovering = Math.min(1, ch.recovering + dt * 1.15);
+    }
+  }
+
+  const grav = -22 * dt * dt;
+  const damp = slowMo ? 0.99 : 0.975;
+
+  for (const ch of characters) {
+    const hips = ch.parts.hips;
+    const isDead = ch.hp <= 0;
+    const isRagdoll = isDead || ch.knockedTimer > 0;
+    const rec = ch.recovering;
+
+    if (!isRagdoll && rec > 0 && rec < 1 && hips !== dragged) {
+      hips.pos.y += (2.05 - hips.pos.y) * 0.14;
+      hips.prev.copy(hips.pos);
+    }
+
+    for (const key in ch.parts) {
+      const b = ch.parts[key];
+      if (b.hitCooldown > 0) b.hitCooldown -= dt;
+      if (b === dragged) continue;
+
+      if (!isRagdoll && rec >= 1) {
+        const breath = Math.sin(now * 0.004 + hips.pos.x) * 0.035;
+        const tx = hips.pos.x + b.relOffset.x;
+        const ty = hips.pos.y + b.relOffset.y + (b.relOffset.y > 0.2 ? breath : 0);
+        const tz = hips.pos.z + b.relOffset.z;
+        b.pos.x += (tx - b.pos.x) * 0.25;
+        b.pos.y += (ty - b.pos.y) * 0.3;
+        b.pos.z += (tz - b.pos.z) * 0.25;
+        b.prev.copy(b.pos);
+      } else if (!isRagdoll && rec > 0) {
+        const tx = hips.pos.x + b.relOffset.x;
+        const ty = hips.pos.y + b.relOffset.y;
+        const tz = hips.pos.z + b.relOffset.z;
+        const pull = 0.08 + rec * 0.22;
+        b.pos.x += (tx - b.pos.x) * pull;
+        b.pos.y += (ty - b.pos.y) * pull;
+        b.pos.z += (tz - b.pos.z) * pull;
+        b.prev.lerp(b.pos, 0.5);
+      } else {
+        let vx = Math.max(-1.5, Math.min(1.5, (b.pos.x - b.prev.x) * damp));
+        let vy = Math.max(-1.5, Math.min(1.5, (b.pos.y - b.prev.y) * damp));
+        let vz = Math.max(-1.5, Math.min(1.5, (b.pos.z - b.prev.z) * damp));
+        const speed = Math.hypot(vx, vy, vz);
+        b.prev.copy(b.pos);
+        b.pos.x += vx; b.pos.y += vy + grav; b.pos.z += vz;
+
+        if (b.pos.y < b.halfY) {
+          if (speed > 0.85 && b.hitCooldown <= 0) {
+            b.hitCooldown = 0.35;
+            damageCharacter(ch, Math.min(35, (speed - 0.8) * 24));
+            spawnBurst(b.pos, 0xef4444, 3, 4);
+          }
+          b.pos.y = b.halfY;
+          b.prev.x = b.pos.x - vx * 0.6;
+          b.prev.z = b.pos.z - vz * 0.6;
+        }
+      }
+
+      const bound = 42;
+      if (Math.abs(b.pos.x) > bound) b.pos.x = Math.sign(b.pos.x) * bound;
+      if (Math.abs(b.pos.z) > bound) b.pos.z = Math.sign(b.pos.z) * bound;
+    }
+
+    // Cập nhật thanh máu nổi trên đầu
+    const headPos = ch.parts.head.pos;
+    ch.hpBar.group.position.set(headPos.x, headPos.y + 0.9, headPos.z);
+    ch.hpBar.group.lookAt(camera.position);
+  }
+
+  for (let iter = 0; iter < 6; iter++) {
+    for (const c of constraints) {
+      if (c.a.char.hp > 0 && c.a.char.knockedTimer <= 0 && c.a.char.recovering >= 1) continue;
+      const diff = c.b.pos.clone().sub(c.a.pos);
+      const dist = diff.length();
+      if (dist < 0.0001) continue;
+      let target = dist;
+      if (dist < c.minLen) target = c.minLen;
+      else if (dist > c.maxLen) target = c.maxLen;
+      else target = c.rest;
+
+      const delta = diff.normalize().multiplyScalar((dist - target) * c.stiffness);
+      if (c.a !== dragged && c.b !== dragged) {
+        c.a.pos.add(delta.clone().multiplyScalar(0.5));
+        c.b.pos.sub(delta.clone().multiplyScalar(0.5));
+      } else if (c.a === dragged) {
+        c.b.pos.sub(delta);
+      } else {
+        c.a.pos.add(delta);
+      }
+    }
+  }
+
+  for (const b of bodies) {
+    b.mesh.position.copy(b.pos);
+    const ch = b.char;
+    if (ch.hp > 0 && ch.knockedTimer <= 0 && ch.recovering >= 1) {
+      b.mesh.rotation.set(0, 0, 0);
+    } else if (ch.hp > 0 && ch.knockedTimer <= 0) {
+      b.mesh.rotation.x *= 0.85;
+      b.mesh.rotation.z *= 0.85;
+    } else {
+      const dx = Math.max(-0.5, Math.min(0.5, b.pos.x - b.prev.x));
+      const dz = Math.max(-0.5, Math.min(0.5, b.pos.z - b.prev.z));
+      b.mesh.rotation.z = -dx * 1.1;
+      b.mesh.rotation.x = dz * 1.1;
+    }
+  }
+
+  for (let i = bursts.length - 1; i >= 0; i--) {
+    const p = bursts[i];
+    p.life -= rawDt;
+    p.vel.y -= 20 * rawDt;
+    p.mesh.position.addScaledVector(p.vel, rawDt);
+    p.mesh.scale.setScalar(Math.max(0.01, p.life * 1.6));
+    if (p.life <= 0) { scene.remove(p.mesh); bursts.splice(i, 1); }
+  }
+
+  renderer.render(scene, camera);
+}
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+resetScene();
+loop(performance.now());
+</script>
+</body>
+</html>
